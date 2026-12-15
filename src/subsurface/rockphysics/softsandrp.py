@@ -15,14 +15,45 @@ from numpy.random import poisson
 # internal load
 from misc.system_tools.environ_var import OpenBlasSingleThread  # Single threaded OpenBLAS runs
 
+CO2_MODULUS_OPTIONS = ('batzle_wang', 'span_wagner')
+
+# Span-Wagner CO2 modulus, tabulated once per process and temperature, since a CoolProp call per
+# cell is slow. p from 8 MPa (above the critical 7.38 MPa: one phase at every T) to 80 MPa, step
+# 0.05 MPa.
+CO2_P_TAB = np.linspace(8.0, 80.0, 1441)
+_CO2_K_TAB = {}
+
+
+def co2_modulus_table(t):
+    """K = rho c^2 (MPa) of CO2 (Span & Wagner 1996, CoolProp HEOS) on CO2_P_TAB at temperature t
+    (deg C)."""
+    key = float(t)
+    if key not in _CO2_K_TAB:
+        pp, tt = CO2_P_TAB, np.full(CO2_P_TAB.shape, key)
+        rho = PropsSI('D', 'T', tt + 273.15, 'P', pp * 1e6, 'CO2')
+        c = PropsSI('A', 'T', tt + 273.15, 'P', pp * 1e6, 'CO2')
+        _CO2_K_TAB[key] = rho * c ** 2 * 1e-6
+    return _CO2_K_TAB[key]
+
+
+def co2_modulus_span_wagner(press, t):
+    """CO2 bulk modulus (MPa) at pressure press (MPa) and temperature t (deg C), interpolated
+    linearly in p in the Span-Wagner table."""
+    p = float(press)
+    if not CO2_P_TAB[0] <= p <= CO2_P_TAB[-1]:
+        raise ValueError(f'CO2 table covers {CO2_P_TAB[0]}-{CO2_P_TAB[-1]} MPa; got p = {p} MPa')
+    return float(np.interp(p, CO2_P_TAB, co2_modulus_table(t)))
+
 
 class elasticproperties:
     """
     Calculate elastic properties from standard
     rock-physics models, specifically following Batzle
     and Wang, Geophysics, 1992, for fluid properties, and
-    Report 1 in Abul Fahimuddin's thesis at Universty of
-    Bergen (2010) for other properties.
+    Report 1 in Abul Fahimuddin's thesis at University of
+    Bergen (2010) for other properties. The CO2 bulk
+    modulus can instead follow Span and Wagner, J. Phys.
+    Chem. Ref. Data, 1996 (option co2_modulus below).
 
     Options (keys in the pem block of the toml)
     -------------------------------------------
@@ -30,6 +61,12 @@ class elasticproperties:
         Lower limit of the porosity. Default: no limit, as before. Cells below get min_porosity
         in the dry-rock moduli, density and Gassmann. Without a limit, porosity exactly 0 gives
         0/0 in Gassmann (NaN), and a near-zero porosity gives the pure mineral.
+    co2_modulus : {'batzle_wang', 'span_wagner'}, optional
+        CO2 bulk modulus. 'span_wagner' is recommended: K = rho c^2 (adiabatic) from the Span &
+        Wagner (1996) equation of state for CO2, via CoolProp (HEOS); the table covers 8-80 MPa.
+        'batzle_wang' (default, as before): Batzle & Wang's (1992) correlation for hydrocarbon
+        gas, with the gravity of CO2; it gives 2.3-3.2 times too high a modulus for CO2 at
+        25-35 MPa and 37 C.
 
     Example
     -------
@@ -81,6 +118,9 @@ class elasticproperties:
             self.parallel = self.input_dict['parallel']
 
         # Options (see the class docstring)
+        self.co2_modulus = str(self.input_dict.get('co2_modulus', 'batzle_wang')).lower()
+        if self.co2_modulus not in CO2_MODULUS_OPTIONS:
+            raise ValueError(f"pem co2_modulus = '{self.co2_modulus}'; choose from {CO2_MODULUS_OPTIONS}")
         value = self.input_dict.get('min_porosity')
         self.min_porosity = None if value is None else float(value)
         if self.min_porosity is not None and not 0.0 < self.min_porosity < 1.0:
@@ -546,7 +586,11 @@ class elasticproperties:
             else:
                 pbulk = K_w
 
-        elif fphase.lower() == "gas" and CO2 is True: # refers to CO2
+        elif fphase.lower() == "gas" and CO2 is True and getattr(self, 'co2_modulus', 'batzle_wang') == 'span_wagner':
+            # CO2, K = rho c^2 from Span & Wagner (1996) (option co2_modulus = 'span_wagner')
+            pbulk = co2_modulus_span_wagner(press, t)
+
+        elif fphase.lower() == "gas" and CO2 is True: # refers to CO2 (Batzle-Wang, default)
             R = 8.3145  # J.mol-1K-1 gas constant for CO2
             gs = 1.5189  # Specific gravity #https://www.engineeringtoolbox.com/specific-gravities-gases-d_334.html
             ta, p_pr, t_pr = self.pseudo_p_t(press, t, gs)

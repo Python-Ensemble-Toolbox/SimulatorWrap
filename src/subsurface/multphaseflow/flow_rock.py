@@ -318,6 +318,8 @@ class flow_rock(flow):
                     self.pem_input['param_file'] = elem[1]
                 if elem[0] == 'min_porosity':  # softsandrp lower limit of the porosity (default: none)
                     self.pem_input['min_porosity'] = elem[1]
+                if elem[0] == 'co2_modulus':  # softsandrp CO2 modulus: 'batzle_wang' (default) or 'span_wagner'
+                    self.pem_input['co2_modulus'] = elem[1]
 
 
             pem = getattr(import_module('subsurface.rockphysics.' +
