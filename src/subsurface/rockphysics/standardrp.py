@@ -373,14 +373,14 @@ class elasticproperties:
         # -----------------------------------------------
         #
         if fphase.lower() == "oil":
-            coeffsrho = np.array([0.8, 829.9])
-            coeffsbulk = np.array([10.42, 995.79])
+            coeffsrho = (0.8, 829.9)
+            coeffsbulk = (10.42, 995.79)
         elif fphase.lower() == "wat":
-            coeffsrho = np.array([0.3, 1067.3])
-            coeffsbulk = np.array([9.0, 2807.6])
+            coeffsrho = (0.3, 1067.3)
+            coeffsbulk = (9.0, 2807.6)
         elif fphase.lower() == "gas":
-            coeffsrho = np.array([4.7, 13.4])
-            coeffsbulk = np.array([2.75, 0.0])
+            coeffsrho = (4.7, 13.4)
+            coeffsbulk = (2.75, 0.0)
         else:
             print("\nError in phaseprops method")
             print("Illegal fluid phase name.")
@@ -457,11 +457,8 @@ class elasticproperties:
         # Calculate bulk and shear solid rock (mineral)
         # moduli as arithmetic means of the respective
         # bounds
-        #
-        bulkb = np.array([bulkl, bulku])
-        shearb = np.array([shearl, shearu])
-        bulks = np.mean(bulkb)
-        shears = np.mean(shearb)
+        bulks = (bulkl + bulku)/2
+        shears = (shearl + shearu)/2
         #
         return denss, bulks, shears
     #

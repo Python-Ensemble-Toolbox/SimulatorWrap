@@ -182,6 +182,7 @@ class elasticproperties:
             p_init = [None for _ in range(len(saturations[:, 0]))]
 
 
+        n_cells = saturations.shape[0]
         if dens is not None:
             assert (len(dens) == len(phases))
             # Transpose makes it a no. grid cells x phases array
@@ -190,7 +191,15 @@ class elasticproperties:
         #
         denss, bulks, shears = self._solidprops_Johansen()
 
-        for i in range(len(saturations[:, 0])):
+        # Per-cell results of the loop; the saturated properties are computed for all cells at
+        # once after the loop (same expressions, element by element)
+        densf_arr = np.empty(n_cells, dtype=float)
+        bulkf_arr = np.empty(n_cells, dtype=float)
+        peff_arr = np.empty(n_cells, dtype=float)
+        bulkd_arr = np.empty(n_cells, dtype=float)
+        sheard_arr = np.empty(n_cells, dtype=float)
+
+        for i in range(n_cells):
             #
             # Calculate fluid properties
             #
@@ -205,64 +214,40 @@ class elasticproperties:
                 densf = self._fluid_dens(saturations[i, :], dens[i, :])
 
                 bulkf = self._fluidprops_Brie(self.phases, saturations[i, :], pressure[i], densf)
-            #
-            #denss, bulks, shears = \
-            #    self._solidprops(porosity[i], ntg[i], i)
-
+            densf_arr[i] = densf
+            bulkf_arr[i] = bulkf
             #
             # Calculate dry rock moduli
             #
+            peff_arr[i] = self._effective_pressure(poverburden[i], pressure[i])
+            bulkd_arr[i], sheard_arr[i] = \
+                self._dryrockmoduli_Smeaheia(coordnumber, phicritical, porosity[i], peff_arr[i], bulks, shears)
 
-            #bulkd, sheard = \
-            #    self._dryrockmoduli(porosity[i],
-            #                        overburden[i],
-            #                        pressure[i], bulks,
-            #                        shears, i, ntg[i], p_init[i], denss, Rs[i], self.phases)
-            #
-            peff = self._effective_pressure(poverburden[i], pressure[i])
-
-
-            bulkd, sheard = \
-                self._dryrockmoduli_Smeaheia(coordnumber, phicritical, porosity[i], peff, bulks, shears)
-
-            # -------------------------------
-            # Calculate saturated properties
-            # -------------------------------
-            #
-            # Density (kg/m3)
-            #
-            self.dens[i] = (porosity[i]*densf +
-                            (1-porosity[i])*denss)
-            #
-            # Moduli (MPa)
-            #
-            self.bulkmod[i] = \
-                bulkd + (1 - bulkd/bulks)**2 / \
-                (porosity[i]/bulkf +
-                 (1-porosity[i])/bulks -
-                 bulkd/(bulks**2))
-            self.shearmod[i] = sheard
-            #
-            # Velocities (km/s)
-            #
-            self.bulkvel[i] = \
-                np.sqrt((abs(self.bulkmod[i]) +
-                             4*self.shearmod[i]/3)/(self.dens[i]))
-            self.shearvel[i] = \
-                np.sqrt(self.shearmod[i] /
-                            (self.dens[i]))
-            #
-            # convert from (km/s) to (m/s)
-            #
-            self.bulkvel[i] *= 1000
-            self.shearvel[i] *= 1000
-            #
-            # Impedance (m/s)*(kg/m3)
-            #
-            self.bulkimp[i] = self.dens[i] * \
-                self.bulkvel[i]
-            self.shearimp[i] = self.dens[i] * \
-                self.shearvel[i]
+        # -------------------------------
+        # Calculate saturated properties
+        # -------------------------------
+        porosity = np.asarray(porosity, dtype=float)
+        #
+        # Density (kg/m3)
+        #
+        self.dens[:] = porosity * densf_arr + (1 - porosity) * denss
+        #
+        # Moduli (MPa)
+        #
+        self.bulkmod[:] = bulkd_arr + (1 - bulkd_arr / bulks) ** 2 / (
+            porosity / bulkf_arr + (1 - porosity) / bulks - bulkd_arr / (bulks ** 2)
+        )
+        self.shearmod[:] = sheard_arr
+        #
+        # Velocities (km/s -> m/s)
+        #
+        self.bulkvel[:] = 1000 * np.sqrt((np.abs(self.bulkmod) + 4 * self.shearmod / 3) / self.dens)
+        self.shearvel[:] = 1000 * np.sqrt(self.shearmod / self.dens)
+        #
+        # Impedance (m/s)*(kg/m3)
+        #
+        self.bulkimp[:] = self.dens * self.bulkvel
+        self.shearimp[:] = self.dens * self.shearvel
 
 
 
@@ -521,14 +506,16 @@ class elasticproperties:
         if fphase.lower() == "wat": # refers to pure water or brine
             #Compute the bulk modulus of pure water as a function of temperature and pressure
             #using Batzle and Wang (1992).
-            if np.any(press > 100):
+            # press is a scalar (one cell per call from calc_props); np.any was slow here
+            if press > 100:
                 print('pressures above about 100 MPa-> inaccurate estimations of water velocity')
             w = np.array([[1.40285e+03, 1.52400e+00, 3.43700e-03, -1.19700e-05],
                           [4.87100e+00, -1.11000e-02, 1.73900e-04, -1.62800e-06],
                           [-4.78300e-02, 2.74700e-04, -2.13500e-06, 1.23700e-08],
                           [1.48700e-04, -6.50300e-07, -1.45500e-08, 1.32700e-10],
                           [-2.19700e-07, 7.98700e-10, 5.23000e-11, -4.61400e-13]])
-            v_w = sum(w[i, j] * t ** i * press ** j for i in range(5) for j in range(4)) # m/s
+            # v_w = sum(w[i, j] * t ** i * press ** j for i in range(5) for j in range(4))  (m/s)
+            v_w = np.dot(t ** np.arange(5), w @ press ** np.arange(4))
             K_w = fdens * v_w ** 2 * 1e-6
             if CO2 is True: # refers to brine
                 salinity = 35000 / 1000000
@@ -624,14 +611,14 @@ class elasticproperties:
         # -----------------------------------------------
         #
         if fphase.lower() == "oil":
-            coeffsrho = np.array([0.8, 829.9])
-            coeffsbulk = np.array([10.42, 995.79])
+            coeffsrho = (0.8, 829.9)
+            coeffsbulk = (10.42, 995.79)
         elif fphase.lower() == "wat":
-            coeffsrho = np.array([0.3, 1067.3])
-            coeffsbulk = np.array([9.0, 2807.6])
+            coeffsrho = (0.3, 1067.3)
+            coeffsbulk = (9.0, 2807.6)
         elif fphase.lower() == "gas":
-            coeffsrho = np.array([4.7, 13.4])
-            coeffsbulk = np.array([2.75, 0.0])
+            coeffsrho = (4.7, 13.4)
+            coeffsbulk = (2.75, 0.0)
         else:
             print("\nError in phaseprops method")
             print("Illegal fluid phase name.")
