@@ -1,4 +1,4 @@
-"""The pem options of softsandrp: min_porosity, co2_modulus, temperature and brine_density.
+"""The pem options of softsandrp: min_porosity, co2_modulus, temperature, brine_density and salinity.
 
 Defaults give the behaviour from before the options, except brine_density (default
 'phase', a correction; 'mixture' gives the old behaviour).
@@ -196,3 +196,25 @@ def test_brine_modulus_uses_the_brine_density():
 def test_unknown_brine_density_raises():
     with pytest.raises(ValueError, match='brine_density'):
         make_pem(brine_density='wood')
+
+
+def test_salinity_default_and_range():
+    assert make_pem().salinity == 0.035
+    for value in (-0.01, 0.3):
+        with pytest.raises(ValueError, match='salinity'):
+            make_pem(salinity=value)
+
+
+def test_salinity_sets_the_brine_velocity():
+    # 30 MPa, 37 C: v_b 1608 m/s at 35 g/kg, 1573 m/s (pure water) at 0
+    for salinity, v_ref in ((0.035, 1608.0), (0.0, 1572.8)):
+        k = make_pem(salinity=salinity)._phaseprops_Smeaheia('WAT', 30.0, 1000.0)
+        assert np.sqrt(k * 1e6 / 1000.0) == pytest.approx(v_ref, abs=0.1)
+
+
+def test_salinity_changes_only_vp():
+    data, pob = cells()
+    salt = run(make_pem(), pob, data)
+    fresh = run(make_pem(salinity=0.0), pob, data)
+    assert np.all(fresh[0] < salt[0])
+    np.testing.assert_array_equal(fresh[1:], salt[1:])

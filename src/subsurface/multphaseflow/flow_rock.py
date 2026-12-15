@@ -324,6 +324,8 @@ class flow_rock(flow):
                     self.pem_input['temperature'] = elem[1]  # or 'cell' (TEMP of the flow results)
                 if elem[0] == 'brine_density':  # softsandrp brine density in K_b: 'phase' (default)
                     self.pem_input['brine_density'] = elem[1]  # or 'mixture' (the old behaviour)
+                if elem[0] == 'salinity':  # softsandrp brine salinity, mass fraction (default 0.035)
+                    self.pem_input['salinity'] = elem[1]
 
 
             pem = getattr(import_module('subsurface.rockphysics.' +

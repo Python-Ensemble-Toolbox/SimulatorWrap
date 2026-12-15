@@ -20,6 +20,7 @@ TEMPERATURE_OPTIONS = ('fixed', 'cell')
 T_FIXED = 37  # deg C, the fixed PEM temperature (default t of the fluid functions)
 BRINE_DENSITY_OPTIONS = ('phase', 'mixture')
 BRINE_DENSITY = 'phase'  # default brine_density
+SALINITY = 0.035  # default salinity (mass fraction)
 
 # Span-Wagner CO2 modulus, tabulated once per process, since a CoolProp call per cell is slow.
 # p from 8 MPa (above the critical 7.38 MPa: one phase at every T) to 80 MPa, step 0.05 MPa;
@@ -99,6 +100,10 @@ class elasticproperties:
         Wang's salinity term for rho_b, which was added in g/cm3 to a density in kg/m3
         (negligible). In CO2 cells the brine modulus is then 0.2-6 % too low (S_g 0.02-0.5) and
         vp up to ~0.5 % too low (Brie weights the brine with S_w^5).
+    salinity : float, optional
+        Salt mass fraction of the brine in Batzle & Wang's brine velocity. Default 0.035
+        (35 g/kg), as before. Should match the flow model, e.g. 0 for a deck without SALINITY.
+        With brine_density 'phase' it only sets v_b.
 
     Example
     -------
@@ -159,6 +164,9 @@ class elasticproperties:
         self.brine_density = str(self.input_dict.get('brine_density', BRINE_DENSITY)).lower()
         if self.brine_density not in BRINE_DENSITY_OPTIONS:
             raise ValueError(f"pem brine_density = '{self.brine_density}'; choose from {BRINE_DENSITY_OPTIONS}")
+        self.salinity = float(self.input_dict.get('salinity', SALINITY))
+        if not 0.0 <= self.salinity < 0.3:
+            raise ValueError(f"pem salinity = {self.salinity} (mass fraction); must be in [0, 0.3)")
         value = self.input_dict.get('min_porosity')
         self.min_porosity = None if value is None else float(value)
         if self.min_porosity is not None and not 0.0 < self.min_porosity < 1.0:
@@ -635,7 +643,7 @@ class elasticproperties:
             v_w = np.dot(t ** np.arange(5), w @ press ** np.arange(4))
             K_w = fdens * v_w ** 2 * 1e-6
             if CO2 is True: # refers to brine
-                salinity = 35000 / 1000000
+                salinity = getattr(self, 'salinity', SALINITY)  # mass fraction (pem option salinity)
                 s1 = 1170 - 9.6 * t + 0.055 * t ** 2 - 8.5e-5 * t ** 3 + 2.6 * press - 0.0029 * t * press - 0.0476 * press ** 2
                 s15 = 780 - 10 * press + 0.16 * press ** 2
                 s2 = -820
