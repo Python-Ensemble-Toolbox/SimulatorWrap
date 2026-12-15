@@ -24,6 +24,13 @@ class elasticproperties:
     Report 1 in Abul Fahimuddin's thesis at Universty of
     Bergen (2010) for other properties.
 
+    Options (keys in the pem block of the toml)
+    -------------------------------------------
+    min_porosity : float, optional
+        Lower limit of the porosity. Default: no limit, as before. Cells below get min_porosity
+        in the dry-rock moduli, density and Gassmann. Without a limit, porosity exactly 0 gives
+        0/0 in Gassmann (NaN), and a near-zero porosity gives the pure mineral.
+
     Example
     -------
     >>> porosity = 0.2
@@ -73,6 +80,12 @@ class elasticproperties:
         if 'parallel' in self.input_dict:
             self.parallel = self.input_dict['parallel']
 
+        # Options (see the class docstring)
+        value = self.input_dict.get('min_porosity')
+        self.min_porosity = None if value is None else float(value)
+        if self.min_porosity is not None and not 0.0 < self.min_porosity < 1.0:
+            raise ValueError(f"pem min_porosity = {self.min_porosity}; must be in (0, 1)")
+
     def _filter(self):
         bulkmod = self.bulkimp
         self.bulkimp = bulkmod.flatten()
@@ -121,6 +134,10 @@ class elasticproperties:
         # Load "overburden" pressures into local variable to
         # comply with remaining code parts
         poverburden = self.overburden
+
+        # Lower limit of the porosity (pem option min_porosity; default: no limit)
+        if getattr(self, 'min_porosity', None) is not None:
+            porosity = np.maximum(porosity, self.min_porosity)
 
         # debug
         self.pressure = pressure

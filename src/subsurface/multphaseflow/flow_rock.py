@@ -316,6 +316,8 @@ class flow_rock(flow):
                     self.pem_input['grid'] = elem[1]
                 if elem[0] == 'param_file':  # get model parameters required for pem
                     self.pem_input['param_file'] = elem[1]
+                if elem[0] == 'min_porosity':  # softsandrp lower limit of the porosity (default: none)
+                    self.pem_input['min_porosity'] = elem[1]
 
 
             pem = getattr(import_module('subsurface.rockphysics.' +
