@@ -1,6 +1,7 @@
-"""The pem options of softsandrp: min_porosity, co2_modulus and temperature.
+"""The pem options of softsandrp: min_porosity, co2_modulus, temperature and brine_density.
 
-Defaults give the behaviour from before the options.
+Defaults give the behaviour from before the options, except brine_density (default
+'phase', a correction; 'mixture' gives the old behaviour).
 """
 import numpy as np
 import pytest
@@ -161,3 +162,37 @@ def test_temperature_argument_checked():
         run(make_pem(), pob, data, temperature=np.full(10, 37.0))
     with pytest.raises(ValueError, match='cell temperatures for'):
         run(make_pem(temperature='cell'), pob, data, temperature=np.full(9, 37.0))
+
+
+def test_brine_density_default_is_phase():
+    assert make_pem().brine_density == 'phase'
+
+
+@pytest.mark.parametrize('co2_modulus', ['batzle_wang', 'span_wagner'])
+def test_brine_density_phase_vs_mixture(co2_modulus):
+    data, pob = cells()
+    phase = run(make_pem(co2_modulus=co2_modulus), pob, data)
+    mixture = run(make_pem(co2_modulus=co2_modulus, brine_density='mixture'), pob, data)
+    co2 = np.asarray(data['saturations'][1]) > 0
+    # brine only: the same density; 'mixture' only adds the (negligible) old salinity term
+    np.testing.assert_allclose(phase[0, ~co2], mixture[0, ~co2], rtol=3e-5)
+    # with CO2 the brine is denser than the mixture: stiffer brine, faster rock
+    assert np.all(phase[0, co2] > mixture[0, co2])
+    np.testing.assert_array_equal(phase[1:], mixture[1:])   # vs and rho do not use the moduli
+
+
+def test_brine_modulus_uses_the_brine_density():
+    pem = make_pem()
+    k_b = pem._phaseprops_Smeaheia('WAT', 30.0, 1020.0)
+    k_g = pem._phaseprops_Smeaheia('GAS', 30.0, 900.0)
+    s_w = 0.7
+    expected = (k_b - k_g) * s_w ** 5 + k_g
+    k = pem._fluidprops_Brie(['WAT', 'GAS'], [s_w, 1 - s_w], 30.0, np.array([1020.0, 900.0]))
+    assert k == pytest.approx(expected, rel=1e-14)
+    # K_b = rho_b v_b^2: proportional to the brine density
+    assert pem._phaseprops_Smeaheia('WAT', 30.0, 1010.0) / k_b == pytest.approx(1010.0 / 1020.0, rel=1e-14)
+
+
+def test_unknown_brine_density_raises():
+    with pytest.raises(ValueError, match='brine_density'):
+        make_pem(brine_density='wood')

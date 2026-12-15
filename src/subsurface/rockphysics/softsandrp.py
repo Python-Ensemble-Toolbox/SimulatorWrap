@@ -18,6 +18,8 @@ from misc.system_tools.environ_var import OpenBlasSingleThread  # Single threade
 CO2_MODULUS_OPTIONS = ('batzle_wang', 'span_wagner')
 TEMPERATURE_OPTIONS = ('fixed', 'cell')
 T_FIXED = 37  # deg C, the fixed PEM temperature (default t of the fluid functions)
+BRINE_DENSITY_OPTIONS = ('phase', 'mixture')
+BRINE_DENSITY = 'phase'  # default brine_density
 
 # Span-Wagner CO2 modulus, tabulated once per process, since a CoolProp call per cell is slow.
 # p from 8 MPa (above the critical 7.38 MPa: one phase at every T) to 80 MPa, step 0.05 MPa;
@@ -90,6 +92,13 @@ class elasticproperties:
         cells, the reservoir temperature of Smeaheia, for which this PEM was made. 'cell': the
         temperature of each cell (TEMP from the flow simulator, passed to calc_props by
         flow_rock.calc_pem), for CO2 and brine.
+    brine_density : {'phase', 'mixture'}, optional
+        Density in the brine modulus K_b = rho_b v_b^2. 'phase' (default): the brine density of
+        the flow simulator (dens in calc_props) as it is. 'mixture': the old behaviour, to
+        reproduce older results: the density of the fluid mixture (brine + gas), plus Batzle &
+        Wang's salinity term for rho_b, which was added in g/cm3 to a density in kg/m3
+        (negligible). In CO2 cells the brine modulus is then 0.2-6 % too low (S_g 0.02-0.5) and
+        vp up to ~0.5 % too low (Brie weights the brine with S_w^5).
 
     Example
     -------
@@ -147,6 +156,9 @@ class elasticproperties:
         self.temperature = str(self.input_dict.get('temperature', 'fixed')).lower()
         if self.temperature not in TEMPERATURE_OPTIONS:
             raise ValueError(f"pem temperature = '{self.temperature}'; choose from {TEMPERATURE_OPTIONS}")
+        self.brine_density = str(self.input_dict.get('brine_density', BRINE_DENSITY)).lower()
+        if self.brine_density not in BRINE_DENSITY_OPTIONS:
+            raise ValueError(f"pem brine_density = '{self.brine_density}'; choose from {BRINE_DENSITY_OPTIONS}")
         value = self.input_dict.get('min_porosity')
         self.min_porosity = None if value is None else float(value)
         if self.min_porosity is not None and not 0.0 < self.min_porosity < 1.0:
@@ -314,8 +326,9 @@ class elasticproperties:
                                           saturations[i, :], pressure[i], Rs[i])
             else:
                 densf = self._fluid_dens(saturations[i, :], dens[i, :])
-
-                bulkf = self._fluidprops_Brie(self.phases, saturations[i, :], pressure[i], densf, **t_kw[i])
+                # each phase its own density (default), or the mixture density for all ('mixture')
+                fdens = densf if getattr(self, 'brine_density', BRINE_DENSITY) == 'mixture' else dens[i, :]
+                bulkf = self._fluidprops_Brie(self.phases, saturations[i, :], pressure[i], fdens, **t_kw[i])
             densf_arr[i] = densf
             bulkf_arr[i] = bulkf
             #
@@ -521,13 +534,15 @@ class elasticproperties:
         #
 
 
+        # fdens: one density for all phases, or one per phase (same order as fphases)
         for i in range(len(fphases)):
             #
+            fdens_i = fdens[i] if np.ndim(fdens) else fdens
             if fphases[i].lower() in ["oil", "wat"]:
                 fsatsl = fsats[i]
-                pbulkl = self._phaseprops_Smeaheia(fphases[i], fpress, fdens, Rs, t=t)
+                pbulkl = self._phaseprops_Smeaheia(fphases[i], fpress, fdens_i, Rs, t=t)
             elif fphases[i].lower() in ["gas"]:
-                pbulkg = self._phaseprops_Smeaheia(fphases[i], fpress, fdens, Rs, t=t)
+                pbulkg = self._phaseprops_Smeaheia(fphases[i], fpress, fdens_i, Rs, t=t)
 
 
         fbulk = (pbulkl - pbulkg) * (fsatsl)**e + pbulkg
@@ -625,8 +640,14 @@ class elasticproperties:
                 s15 = 780 - 10 * press + 0.16 * press ** 2
                 s2 = -820
                 v_b = v_w + s1 * salinity + s15 * salinity ** 1.5 + s2 * salinity ** 2
-                x = 300 * press - 2400 * press * salinity + t * (80 + 3 * t - 3300 * salinity - 13 * press + 47 * press * salinity)
-                rho_b = fdens + salinity * (0.668 + 0.44 * salinity + 1e-6 * x)
+                if getattr(self, 'brine_density', BRINE_DENSITY) == 'mixture':
+                    # as before: Batzle & Wang's salinity term (g/cm3) added to fdens (kg/m3)
+                    x = 300 * press - 2400 * press * salinity + t * (80 + 3 * t - 3300 * salinity - 13 * press + 47 * press * salinity)
+                    rho_b = fdens + salinity * (0.668 + 0.44 * salinity + 1e-6 * x)
+                else:
+                    # the flow simulator's brine density already holds its salt; the term above
+                    # converts pure water to brine and would count the salt twice
+                    rho_b = fdens
                 pbulk = rho_b * v_b ** 2 * 1e-6
             else:
                 pbulk = K_w
