@@ -16,33 +16,51 @@ from numpy.random import poisson
 from misc.system_tools.environ_var import OpenBlasSingleThread  # Single threaded OpenBLAS runs
 
 CO2_MODULUS_OPTIONS = ('batzle_wang', 'span_wagner')
+TEMPERATURE_OPTIONS = ('fixed', 'cell')
+T_FIXED = 37  # deg C, the fixed PEM temperature (default t of the fluid functions)
 
-# Span-Wagner CO2 modulus, tabulated once per process and temperature, since a CoolProp call per
-# cell is slow. p from 8 MPa (above the critical 7.38 MPa: one phase at every T) to 80 MPa, step
-# 0.05 MPa.
+# Span-Wagner CO2 modulus, tabulated once per process, since a CoolProp call per cell is slow.
+# p from 8 MPa (above the critical 7.38 MPa: one phase at every T) to 80 MPa, step 0.05 MPa;
+# T 0-80 C, step 0.5 C. The 2-D table (p, T), which takes longer to build, is only made with
+# temperature 'cell'; with 'fixed' a 1-D table in p at T_FIXED.
 CO2_P_TAB = np.linspace(8.0, 80.0, 1441)
+CO2_T_TAB = np.linspace(0.0, 80.0, 161)
 _CO2_K_TAB = {}
 
 
-def co2_modulus_table(t):
+def co2_modulus_table(t=None):
     """K = rho c^2 (MPa) of CO2 (Span & Wagner 1996, CoolProp HEOS) on CO2_P_TAB at temperature t
-    (deg C)."""
-    key = float(t)
+    (deg C), or on CO2_P_TAB x CO2_T_TAB if t is None."""
+    key = 'pT' if t is None else float(t)
     if key not in _CO2_K_TAB:
-        pp, tt = CO2_P_TAB, np.full(CO2_P_TAB.shape, key)
-        rho = PropsSI('D', 'T', tt + 273.15, 'P', pp * 1e6, 'CO2')
-        c = PropsSI('A', 'T', tt + 273.15, 'P', pp * 1e6, 'CO2')
-        _CO2_K_TAB[key] = rho * c ** 2 * 1e-6
+        if t is None:
+            pp, tt = np.meshgrid(CO2_P_TAB, CO2_T_TAB, indexing='ij')
+        else:
+            pp, tt = CO2_P_TAB, np.full(CO2_P_TAB.shape, float(t))
+        rho = PropsSI('D', 'T', tt.ravel() + 273.15, 'P', pp.ravel() * 1e6, 'CO2')
+        c = PropsSI('A', 'T', tt.ravel() + 273.15, 'P', pp.ravel() * 1e6, 'CO2')
+        _CO2_K_TAB[key] = (rho * c ** 2 * 1e-6).reshape(pp.shape)
     return _CO2_K_TAB[key]
 
 
-def co2_modulus_span_wagner(press, t):
-    """CO2 bulk modulus (MPa) at pressure press (MPa) and temperature t (deg C), interpolated
-    linearly in p in the Span-Wagner table."""
-    p = float(press)
+def co2_modulus_span_wagner(press, t, temperature='fixed'):
+    """CO2 bulk modulus (MPa) at pressure press (MPa) and temperature t (deg C), interpolated in
+    the Span-Wagner table: linear in p at the fixed temperature ('fixed'), bilinear in p and T
+    ('cell')."""
+    p, t = float(press), float(t)
     if not CO2_P_TAB[0] <= p <= CO2_P_TAB[-1]:
         raise ValueError(f'CO2 table covers {CO2_P_TAB[0]}-{CO2_P_TAB[-1]} MPa; got p = {p} MPa')
-    return float(np.interp(p, CO2_P_TAB, co2_modulus_table(t)))
+    if temperature == 'fixed':
+        return float(np.interp(p, CO2_P_TAB, co2_modulus_table(t)))
+    if not CO2_T_TAB[0] <= t <= CO2_T_TAB[-1]:
+        raise ValueError(f'CO2 table covers {CO2_T_TAB[0]}-{CO2_T_TAB[-1]} C; got T = {t} C')
+    K = co2_modulus_table()
+    i = min(int((p - CO2_P_TAB[0]) / (CO2_P_TAB[1] - CO2_P_TAB[0])), CO2_P_TAB.size - 2)
+    j = min(int((t - CO2_T_TAB[0]) / (CO2_T_TAB[1] - CO2_T_TAB[0])), CO2_T_TAB.size - 2)
+    a = (p - CO2_P_TAB[i]) / (CO2_P_TAB[i + 1] - CO2_P_TAB[i])
+    b = (t - CO2_T_TAB[j]) / (CO2_T_TAB[j + 1] - CO2_T_TAB[j])
+    return float((1 - a) * (1 - b) * K[i, j] + a * (1 - b) * K[i + 1, j]
+                 + (1 - a) * b * K[i, j + 1] + a * b * K[i + 1, j + 1])
 
 
 class elasticproperties:
@@ -63,10 +81,15 @@ class elasticproperties:
         0/0 in Gassmann (NaN), and a near-zero porosity gives the pure mineral.
     co2_modulus : {'batzle_wang', 'span_wagner'}, optional
         CO2 bulk modulus. 'span_wagner' is recommended: K = rho c^2 (adiabatic) from the Span &
-        Wagner (1996) equation of state for CO2, via CoolProp (HEOS); the table covers 8-80 MPa.
-        'batzle_wang' (default, as before): Batzle & Wang's (1992) correlation for hydrocarbon
-        gas, with the gravity of CO2; it gives 2.3-3.2 times too high a modulus for CO2 at
-        25-35 MPa and 37 C.
+        Wagner (1996) equation of state for CO2, via CoolProp (HEOS); the tables cover 8-80 MPa
+        (and 0-80 C with temperature 'cell'). 'batzle_wang' (default, as before): Batzle & Wang's
+        (1992) correlation for hydrocarbon gas, with the gravity of CO2; it gives 2.3-3.2 times
+        too high a modulus for CO2 at 25-35 MPa and 37 C.
+    temperature : {'fixed', 'cell'}, optional
+        Temperature of the fluid properties. 'fixed' (default, as before): T_FIXED = 37 C in all
+        cells, the reservoir temperature of Smeaheia, for which this PEM was made. 'cell': the
+        temperature of each cell (TEMP from the flow simulator, passed to calc_props by
+        flow_rock.calc_pem), for CO2 and brine.
 
     Example
     -------
@@ -121,6 +144,9 @@ class elasticproperties:
         self.co2_modulus = str(self.input_dict.get('co2_modulus', 'batzle_wang')).lower()
         if self.co2_modulus not in CO2_MODULUS_OPTIONS:
             raise ValueError(f"pem co2_modulus = '{self.co2_modulus}'; choose from {CO2_MODULUS_OPTIONS}")
+        self.temperature = str(self.input_dict.get('temperature', 'fixed')).lower()
+        if self.temperature not in TEMPERATURE_OPTIONS:
+            raise ValueError(f"pem temperature = '{self.temperature}'; choose from {TEMPERATURE_OPTIONS}")
         value = self.input_dict.get('min_porosity')
         self.min_porosity = None if value is None else float(value)
         if self.min_porosity is not None and not 0.0 < self.min_porosity < 1.0:
@@ -156,7 +182,10 @@ class elasticproperties:
         pass
 
     def calc_props(self, phases, saturations, pressure,
-                   porosity, dens = None, wait_for_proc=None, ntg=None, Rs=None, press_init=None, ensembleMember=None):
+                   porosity, dens = None, wait_for_proc=None, ntg=None, Rs=None, press_init=None, ensembleMember=None,
+                   temperature=None):
+        # temperature: cell temperatures (deg C, active cells), required with the option
+        # temperature = 'cell' and not allowed with 'fixed' (37 C)
         ###
 
         #
@@ -248,6 +277,21 @@ class elasticproperties:
         #
         denss, bulks, shears = self._solidprops_Johansen()
 
+        # Fluid temperature per cell: only passed on with temperature = 'cell', so that the
+        # default ('fixed') calls the fluid functions exactly as before (t = T_FIXED)
+        if getattr(self, 'temperature', 'fixed') == 'cell':
+            if temperature is None:
+                raise ValueError("pem temperature = 'cell' needs the cell temperatures (TEMP) in calc_props")
+            cell_t = np.asarray(temperature, dtype=float).ravel()
+            if cell_t.size != n_cells:
+                raise ValueError(f'{cell_t.size} cell temperatures for {n_cells} cells')
+            t_kw = [{'t': float(tc)} for tc in cell_t]
+        else:
+            if temperature is not None:
+                raise ValueError("cell temperatures given, but pem temperature = 'fixed' (37 C); "
+                                 "set ['temperature', 'cell'] in the pem block")
+            t_kw = [{}] * n_cells
+
         # Per-cell results of the loop; the saturated properties are computed for all cells at
         # once after the loop (same expressions, element by element)
         densf_arr = np.empty(n_cells, dtype=float)
@@ -262,15 +306,16 @@ class elasticproperties:
             #
             if dens is None:
                 densf_SI = self._fluid_densSIprop(self.phases,
-                                          saturations[i, :], pressure[i])
-                bulkf_Brie = self._fluidprops_Brie(self.phases, saturations[i, :], pressure[i], densf_SI)
+                                          saturations[i, :], pressure[i], **t_kw[i])
+                bulkf_Brie = self._fluidprops_Brie(self.phases, saturations[i, :], pressure[i], densf_SI,
+                                                   **t_kw[i])
                 densf, bulkf = \
                     self._fluidprops_Wood(self.phases,
                                           saturations[i, :], pressure[i], Rs[i])
             else:
                 densf = self._fluid_dens(saturations[i, :], dens[i, :])
 
-                bulkf = self._fluidprops_Brie(self.phases, saturations[i, :], pressure[i], densf)
+                bulkf = self._fluidprops_Brie(self.phases, saturations[i, :], pressure[i], densf, **t_kw[i])
             densf_arr[i] = densf
             bulkf_arr[i] = bulkf
             #
@@ -449,7 +494,7 @@ class elasticproperties:
         fdens = sum(fsatsp * fdensp)
         return fdens
 
-    def _fluidprops_Brie(self, fphases, fsats, fpress, fdens, Rs=None, e = 5):
+    def _fluidprops_Brie(self, fphases, fsats, fpress, fdens, Rs=None, e = 5, t = T_FIXED):
         #
         # Calculate fluid density and bulk modulus BRIE et al. 1995
         # Assumes two phases liquid and gas
@@ -480,9 +525,9 @@ class elasticproperties:
             #
             if fphases[i].lower() in ["oil", "wat"]:
                 fsatsl = fsats[i]
-                pbulkl = self._phaseprops_Smeaheia(fphases[i], fpress, fdens, Rs)
+                pbulkl = self._phaseprops_Smeaheia(fphases[i], fpress, fdens, Rs, t=t)
             elif fphases[i].lower() in ["gas"]:
-                pbulkg = self._phaseprops_Smeaheia(fphases[i], fpress, fdens, Rs)
+                pbulkg = self._phaseprops_Smeaheia(fphases[i], fpress, fdens, Rs, t=t)
 
 
         fbulk = (pbulkl - pbulkg) * (fsatsl)**e + pbulkg
@@ -538,7 +583,7 @@ class elasticproperties:
     #
     #-----------------------------------------------------------
     #
-    def _phaseprops_Smeaheia(self, fphase, press, fdens, Rs=None, t = 37, CO2 = True):
+    def _phaseprops_Smeaheia(self, fphase, press, fdens, Rs=None, t = T_FIXED, CO2 = True):
         #
         # Calculate properties for a single fluid phase
         #
@@ -588,7 +633,7 @@ class elasticproperties:
 
         elif fphase.lower() == "gas" and CO2 is True and getattr(self, 'co2_modulus', 'batzle_wang') == 'span_wagner':
             # CO2, K = rho c^2 from Span & Wagner (1996) (option co2_modulus = 'span_wagner')
-            pbulk = co2_modulus_span_wagner(press, t)
+            pbulk = co2_modulus_span_wagner(press, t, getattr(self, 'temperature', 'fixed'))
 
         elif fphase.lower() == "gas" and CO2 is True: # refers to CO2 (Batzle-Wang, default)
             R = 8.3145  # J.mol-1K-1 gas constant for CO2

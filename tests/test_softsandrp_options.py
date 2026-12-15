@@ -1,4 +1,4 @@
-"""The pem options of softsandrp: min_porosity and co2_modulus.
+"""The pem options of softsandrp: min_porosity, co2_modulus and temperature.
 
 Defaults give the behaviour from before the options.
 """
@@ -71,7 +71,7 @@ def test_min_porosity_limits_only_the_low_cells():
             make_pem(min_porosity=value)
 
 
-@pytest.mark.parametrize('key,value', [('co2_modulus', 'peng_robinson')])
+@pytest.mark.parametrize('key,value', [('co2_modulus', 'peng_robinson'), ('temperature', 'opm')])
 def test_unknown_option_raises(key, value):
     with pytest.raises(ValueError):
         make_pem(**{key: value})
@@ -85,25 +85,33 @@ def test_batzle_wang_co2_modulus_unchanged():
 
 def test_span_wagner_outside_table_raises():
     with pytest.raises(ValueError):
-        co2_modulus_span_wagner(5.0, 37)
+        co2_modulus_span_wagner(5.0, 37, 'fixed')
 
 
 def test_defaults_are_the_original_options():
     pem = make_pem()
-    assert pem.co2_modulus == 'batzle_wang'
+    assert pem.co2_modulus == 'batzle_wang' and pem.temperature == 'fixed'
 
 
 @pytest.mark.parametrize('p,t,k_ref', [(25.0, 37.0, 311.0), (30.0, 37.0, 378.0), (30.0, 10.0, 600.0)])
 def test_span_wagner_reference_values(p, t, k_ref):
-    pem = make_pem(co2_modulus='span_wagner')
+    temperature = 'fixed' if t == 37.0 else 'cell'
+    pem = make_pem(co2_modulus='span_wagner', temperature=temperature)
     k = pem._phaseprops_Smeaheia('GAS', p, 900.0, t=t)
     assert k == pytest.approx(k_ref, rel=5e-3)
 
 
 def test_span_wagner_table_matches_coolprop():
     rng = np.random.default_rng(3)
-    for p, t in zip(rng.uniform(15.0, 60.0, 10), rng.uniform(5.0, 75.0, 10)):
-        assert co2_modulus_span_wagner(p, t) == pytest.approx(k_coolprop(p, t), rel=1e-4)
+    for p, t in zip(rng.uniform(15.0, 60.0, 25), rng.uniform(5.0, 75.0, 25)):
+        assert co2_modulus_span_wagner(p, t, 'cell') == pytest.approx(k_coolprop(p, t), rel=2e-3)
+    for p in rng.uniform(15.0, 60.0, 25):
+        assert co2_modulus_span_wagner(p, 37, 'fixed') == pytest.approx(k_coolprop(p, 37.0), rel=1e-4)
+
+
+def test_span_wagner_outside_temperature_table_raises():
+    with pytest.raises(ValueError):
+        co2_modulus_span_wagner(30.0, 90.0, 'cell')
 
 
 def test_span_wagner_lowers_vp_only_with_co2():
@@ -115,3 +123,41 @@ def test_span_wagner_lowers_vp_only_with_co2():
     np.testing.assert_allclose(sw[:, ~co2], bw[:, ~co2], rtol=1e-14)
     assert np.all(sw[0, co2] < bw[0, co2])
     np.testing.assert_array_equal(sw[1:], bw[1:])   # vs and rho do not depend on the CO2 modulus
+
+
+@pytest.mark.parametrize('co2_modulus', ['batzle_wang', 'span_wagner'])
+def test_cell_temperature_37_equals_fixed(co2_modulus):
+    data, pob = cells()
+    fixed = run(make_pem(co2_modulus=co2_modulus), pob, data)
+    cell = run(make_pem(co2_modulus=co2_modulus, temperature='cell'), pob, data,
+               temperature=np.full(data['pressure'].size, 37.0))
+    np.testing.assert_allclose(cell, fixed, rtol=1e-12)
+
+
+def test_cell_temperature_changes_the_result():
+    data, pob = cells()
+    n = data['pressure'].size
+    fixed = run(make_pem(co2_modulus='span_wagner'), pob, data)
+    warm = run(make_pem(co2_modulus='span_wagner', temperature='cell'), pob, data,
+               temperature=np.full(n, 60.0))
+    # the temperature reaches the fluid moduli of both phases: vp changes in every cell (brine
+    # included, so a cell may get faster or slower); vs and rho do not depend on the moduli
+    assert np.all(warm[0] != fixed[0])
+    np.testing.assert_array_equal(warm[1:], fixed[1:])
+    # warmer CO2 is softer (Span-Wagner), warmer brine is stiffer below ~70 C (Batzle-Wang)
+    pem = make_pem(co2_modulus='span_wagner', temperature='cell')
+    assert pem._phaseprops_Smeaheia('GAS', 30.0, 900.0, t=60.0) < pem._phaseprops_Smeaheia('GAS', 30.0, 900.0, t=37.0)
+    assert pem._phaseprops_Smeaheia('WAT', 30.0, 1020.0, t=60.0) > pem._phaseprops_Smeaheia('WAT', 30.0, 1020.0, t=37.0)
+    # in the cells with much CO2 the softer CO2 dominates: lower vp
+    much_co2 = np.asarray(data['saturations'][1]) > 0.3
+    assert np.all(warm[0, much_co2] < fixed[0, much_co2])
+
+
+def test_temperature_argument_checked():
+    data, pob = cells(n=10)
+    with pytest.raises(ValueError, match="needs the cell temperatures"):
+        run(make_pem(temperature='cell'), pob, data)
+    with pytest.raises(ValueError, match="'fixed'"):
+        run(make_pem(), pob, data, temperature=np.full(10, 37.0))
+    with pytest.raises(ValueError, match='cell temperatures for'):
+        run(make_pem(temperature='cell'), pob, data, temperature=np.full(9, 37.0))

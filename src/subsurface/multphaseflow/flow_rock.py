@@ -320,6 +320,8 @@ class flow_rock(flow):
                     self.pem_input['min_porosity'] = elem[1]
                 if elem[0] == 'co2_modulus':  # softsandrp CO2 modulus: 'batzle_wang' (default) or 'span_wagner'
                     self.pem_input['co2_modulus'] = elem[1]
+                if elem[0] == 'temperature':  # softsandrp fluid temperature: 'fixed' (37 C, default)
+                    self.pem_input['temperature'] = elem[1]  # or 'cell' (TEMP of the flow results)
 
 
             pem = getattr(import_module('subsurface.rockphysics.' +
@@ -556,15 +558,23 @@ class flow_rock(flow):
         else:
             densities = None
 
+        # Cell temperatures for the PEM, only with ['temperature', 'cell'] in the pem block
+        # (softsandrp); the default ('fixed', 37 C) calls calc_props as before
+        temp_kw = {}
+        if str(self.pem_input.get('temperature', 'fixed')).lower() == 'cell':
+            tmp = self._get_pem_input('TEMP', time_input)
+            temp_kw['temperature'] = np.array(tmp[~tmp.mask], dtype=float)
+
         # Get elastic parameters
         if hasattr(self, 'ensemble_member') and (self.ensemble_member is not None) and \
                 (self.ensemble_member >= 0):
             self.pem.calc_props(phases, saturations, pem_input['PRESSURE'], pem_input['PORO'],
                                 dens = densities, ntg=pem_input['NTG'], Rs=pem_input['RS'], press_init=P_init,
-                                ensembleMember=self.ensemble_member)
+                                ensembleMember=self.ensemble_member, **temp_kw)
         else:
             self.pem.calc_props(phases, saturations, pem_input['PRESSURE'], pem_input['PORO'],
-                                dens = densities, ntg=pem_input['NTG'], Rs=pem_input['RS'], press_init=P_init)
+                                dens = densities, ntg=pem_input['NTG'], Rs=pem_input['RS'], press_init=P_init,
+                                **temp_kw)
 
     def setup_fwd_run(self, **kwargs):
         # PET calls this with keywords such as `level`; pass them on as flow does
