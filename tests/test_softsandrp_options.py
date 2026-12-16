@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from CoolProp.CoolProp import PropsSI
 
+from subsurface.rockphysics import softsandrp
 from subsurface.rockphysics.softsandrp import co2_modulus_span_wagner, elasticproperties
 
 
@@ -110,9 +111,19 @@ def test_span_wagner_table_matches_coolprop():
         assert co2_modulus_span_wagner(p, 37, 'fixed') == pytest.approx(k_coolprop(p, 37.0), rel=1e-4)
 
 
-def test_span_wagner_outside_temperature_table_raises():
-    with pytest.raises(ValueError):
-        co2_modulus_span_wagner(30.0, 90.0, 'cell')
+def test_span_wagner_below_0_c_matches_coolprop():
+    # Joule-Thomson cooling near an injector can take cells below 0 C (liquid CO2).
+    for p, t in [(30.0, -2.0), (12.0, -25.0), (50.0, -10.0)]:
+        assert co2_modulus_span_wagner(p, t, 'cell') == pytest.approx(k_coolprop(p, t), rel=2e-3)
+
+
+def test_span_wagner_outside_temperature_table_clipped(monkeypatch):
+    monkeypatch.setattr(softsandrp, '_CO2_T_CLIPPED', False)
+    with pytest.warns(UserWarning, match='clipped'):
+        k_hot = co2_modulus_span_wagner(30.0, 90.0, 'cell')
+    assert k_hot == pytest.approx(co2_modulus_span_wagner(30.0, 80.0, 'cell'))
+    assert co2_modulus_span_wagner(30.0, -40.0, 'cell') == pytest.approx(
+        co2_modulus_span_wagner(30.0, -30.0, 'cell'))
 
 
 def test_span_wagner_lowers_vp_only_with_co2():

@@ -5,6 +5,7 @@ __author__ = {'TM', 'TB', 'ML'}
 # standardrp.py
 import numpy as np
 import sys
+import warnings
 import multiprocessing as mp
 from CoolProp.CoolProp import PropsSI # http://coolprop.org/#high-level-interface-example
 import CoolProp.CoolProp as CP
@@ -24,11 +25,13 @@ SALINITY = 0.035  # default salinity (mass fraction)
 
 # Span-Wagner CO2 modulus, tabulated once per process, since a CoolProp call per cell is slow.
 # p from 8 MPa (above the critical 7.38 MPa: one phase at every T) to 80 MPa, step 0.05 MPa;
-# T 0-80 C, step 0.5 C. The 2-D table (p, T), which takes longer to build, is only made with
-# temperature 'cell'; with 'fixed' a 1-D table in p at T_FIXED.
+# T -30 - 80 C, step 0.5 C. Below 0 C since the expansion of CO2 near an injector cools it below the
+# injection temperature (Joule-Thomson); CO2 is then liquid. The 2-D table (p, T), which takes
+# longer to build, is only made with temperature 'cell'; with 'fixed' a 1-D table in p at T_FIXED.
 CO2_P_TAB = np.linspace(8.0, 80.0, 1441)
-CO2_T_TAB = np.linspace(0.0, 80.0, 161)
+CO2_T_TAB = np.linspace(-30.0, 80.0, 221)
 _CO2_K_TAB = {}
+_CO2_T_CLIPPED = False  # set when a temperature outside CO2_T_TAB has been clipped (warn once)
 
 
 def co2_modulus_table(t=None):
@@ -49,14 +52,20 @@ def co2_modulus_table(t=None):
 def co2_modulus_span_wagner(press, t, temperature='fixed'):
     """CO2 bulk modulus (MPa) at pressure press (MPa) and temperature t (deg C), interpolated in
     the Span-Wagner table: linear in p at the fixed temperature ('fixed'), bilinear in p and T
-    ('cell')."""
+    ('cell'). With 'cell', T outside CO2_T_TAB is clipped to the table, with a warning (once per
+    process)."""
     p, t = float(press), float(t)
     if not CO2_P_TAB[0] <= p <= CO2_P_TAB[-1]:
         raise ValueError(f'CO2 table covers {CO2_P_TAB[0]}-{CO2_P_TAB[-1]} MPa; got p = {p} MPa')
     if temperature == 'fixed':
         return float(np.interp(p, CO2_P_TAB, co2_modulus_table(t)))
     if not CO2_T_TAB[0] <= t <= CO2_T_TAB[-1]:
-        raise ValueError(f'CO2 table covers {CO2_T_TAB[0]}-{CO2_T_TAB[-1]} C; got T = {t} C')
+        global _CO2_T_CLIPPED
+        if not _CO2_T_CLIPPED:
+            warnings.warn(f'CO2 table covers {CO2_T_TAB[0]} - {CO2_T_TAB[-1]} C; got T = {t} C, '
+                          f'clipped to the table (warned once per process)', stacklevel=2)
+            _CO2_T_CLIPPED = True
+        t = min(max(t, CO2_T_TAB[0]), CO2_T_TAB[-1])
     K = co2_modulus_table()
     i = min(int((p - CO2_P_TAB[0]) / (CO2_P_TAB[1] - CO2_P_TAB[0])), CO2_P_TAB.size - 2)
     j = min(int((t - CO2_T_TAB[0]) / (CO2_T_TAB[1] - CO2_T_TAB[0])), CO2_T_TAB.size - 2)
@@ -85,7 +94,8 @@ class elasticproperties:
     co2_modulus : {'batzle_wang', 'span_wagner'}, optional
         CO2 bulk modulus. 'span_wagner' is recommended: K = rho c^2 (adiabatic) from the Span &
         Wagner (1996) equation of state for CO2, via CoolProp (HEOS); the tables cover 8-80 MPa
-        (and 0-80 C with temperature 'cell'). 'batzle_wang' (default, as before): Batzle & Wang's
+        (and -30 - 80 C with temperature 'cell'; a cell temperature outside is clipped to the
+        table, with a warning). 'batzle_wang' (default, as before): Batzle & Wang's
         (1992) correlation for hydrocarbon gas, with the gravity of CO2; it gives 2.3-3.2 times
         too high a modulus for CO2 at 25-35 MPa and 37 C.
     temperature : {'fixed', 'cell'}, optional
