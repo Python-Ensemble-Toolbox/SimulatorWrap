@@ -182,6 +182,26 @@ FD_CELLS = [94, 194, 55]
 FD_EPS = 0.01
 
 
+def _central_difference(case_path: Path, options: dict, target: str,
+                        cells: list[int]) -> dict[int, float]:
+    """Central-difference d<target>/dPERMX at `cells`, at `GRADIENT_STEP`."""
+    permx = np.load(case_path / "PERMX.npy")
+    inputs = []
+    for cell in cells:
+        for sign in (1.0, -1.0):
+            perturbed = permx.copy()
+            perturbed[cell] *= 1.0 + sign * FD_EPS
+            inputs.append({"log_permx": np.log(perturbed)})
+
+    simulator = JutulDarcy({**options, "parallel": min(len(inputs), 6)})
+    with _working_directory(case_path):
+        results = simulator(inputs)
+
+    values = np.array([r.loc[GRADIENT_STEP, target] for r in results])
+    plus, minus = values[0::2], values[1::2]
+    return dict(zip(cells, (plus - minus) / (2 * FD_EPS * permx[cells])))
+
+
 def _adjoint_options(options: dict, **extra) -> dict:
     """Base options plus an adjoint request for dWOPR:PRO2/dPERMX."""
     return {
@@ -222,22 +242,7 @@ def finite_difference_gradient(tmp_path_factory, options, tiny_folder):
     """Central-difference dWOPR:PRO2/dPERMX at the cells in `FD_CELLS`."""
     base_tmp = tmp_path_factory.mktemp("finite_difference")
     case_path = _copy_case_folder(base_tmp, tiny_folder, "TINY_FD")
-
-    permx = np.load(case_path / "PERMX.npy")
-    inputs = []
-    for cell in FD_CELLS:
-        for sign in (1.0, -1.0):
-            perturbed = permx.copy()
-            perturbed[cell] *= 1.0 + sign * FD_EPS
-            inputs.append({"log_permx": np.log(perturbed)})
-
-    simulator = JutulDarcy({**options, "parallel": min(len(inputs), 6)})
-    with _working_directory(case_path):
-        results = simulator(inputs)
-
-    values = np.array([r.loc[GRADIENT_STEP, GRADIENT_TARGET] for r in results])
-    plus, minus = values[0::2], values[1::2]
-    return dict(zip(FD_CELLS, (plus - minus) / (2 * FD_EPS * permx[FD_CELLS])))
+    return _central_difference(case_path, options, GRADIENT_TARGET, FD_CELLS)
 
 
 def test_wi_chain_rule_only_changes_perforated_cells(
@@ -374,6 +379,60 @@ def test_adjoint_rtol_reaches_the_adjoint_solver(
 
     assert not np.array_equal(default, tight), "adjoint_rtol has no effect"
     assert np.abs(tight - default).max() < 1e-4 * np.abs(default).max()
+
+
+# --------------------------------------------------------------------------- #
+# Bottom-hole pressure objective
+# --------------------------------------------------------------------------- #
+#: INJ1's control as it appears in the shipped `RUNFILE.mako`.
+TINY_INJ1_CONTROL = "'INJ1' WATER 'OPEN' BHP 2* 300/"
+
+#: INJ1 held at a rate below what it injects at 300 bar, with the pressure
+#: limit out of reach, so its bottom-hole pressure follows the permeability.
+RATE_INJ1_CONTROL = "'INJ1' WATER 'OPEN' RATE 3000 1* 600/"
+
+BHP_TARGET = "WBHP:INJ1"
+
+#: Perforated cells of INJ1 (the objective well) plus one cell far from any well.
+BHP_FD_CELLS = [0, 100, 55]
+
+
+def test_bhp_gradient_matches_finite_differences(tmp_path, options, tiny_folder):
+    """
+    TINY runs every well on BHP control, which pins the bottom-hole pressures
+    and makes their gradients zero. With INJ1 on rate control its pressure
+    responds to the permeability, so the gradient is checked on values that
+    can be wrong.
+    """
+    case_path = _copy_case_folder(tmp_path, tiny_folder, "TINY_BHP")
+    template = case_path / "RUNFILE.mako"
+    original = template.read_text()
+    assert TINY_INJ1_CONTROL in original, "INJ1 control not found in RUNFILE.mako"
+    template.write_text(original.replace(TINY_INJ1_CONTROL, RATE_INJ1_CONTROL, 1))
+
+    bhp_options = {**options, "datatype": [BHP_TARGET]}
+    _, gradient = _run_case(case_path, {
+        **bhp_options,
+        "perm_copied": True,
+        "adjoints": {
+            "WBHP": {
+                "steps": [GRADIENT_STEP],
+                "wellID": "INJ1",
+                "parameters": ["permx"],
+            }
+        },
+    })
+    adjoint = gradient.loc[GRADIENT_STEP, (BHP_TARGET, "permx")]
+    reference = _central_difference(case_path, bhp_options, BHP_TARGET, BHP_FD_CELLS)
+
+    for cell, expected in reference.items():
+        assert expected != 0.0, (
+            f"WBHP:INJ1 does not respond to the permeability of cell {cell}"
+        )
+        np.testing.assert_allclose(
+            adjoint[cell], expected, rtol=0.05,
+            err_msg=f"Adjoint and finite-difference gradients differ at cell {cell}",
+        )
 
 
 # --------------------------------------------------------------------------- #
