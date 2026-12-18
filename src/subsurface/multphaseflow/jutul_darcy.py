@@ -89,16 +89,16 @@ VALID_REPORT_TYPES: frozenset[str]   = frozenset({"days", "dates"})
 
 #: Map summary keyword -> (phase string, is_rate). Cumulative totals
 #: (``WxPT``) are marked ``is_rate=False``; instantaneous rates (``WxPR``,
-#: ``WxIR``) are marked ``is_rate=True``.
+#: ``WxIR``) and the bottom-hole pressure (``WBHP``) are marked ``is_rate=True``.
 PHASE_MAP: dict[str, tuple[str, bool]] = {
     "WOPT": ("oil", False),    "WGPT": ("gas", False),
     "WWPT": ("water", False),  "WLPT": ("liquid", False),
     "WOPR": ("oil", True),     "WGPR": ("gas", True),
     "WWPR": ("water", True),   "WWIR": ("water", True),
-    "WLPR": ("liquid", True),
+    "WLPR": ("liquid", True),  "WBHP": ("bhp", True),
 }
 
-#: Map a phase name to the corresponding JutulDarcy rate-target type name.
+#: Map a phase name to the corresponding JutulDarcy well-target type name.
 RATE_ID_MAP: dict[str, str] = {
     "mass":   "TotalSurfaceMassRate",
     "liquid": "SurfaceLiquidRateTarget",
@@ -106,6 +106,7 @@ RATE_ID_MAP: dict[str, str] = {
     "oil":    "SurfaceOilRateTarget",
     "gas":    "SurfaceGasRateTarget",
     "rate":   "TotalRateTarget",
+    "bhp":    "BottomHolePressureTarget",
 }
 
 #: Display units for known summary keywords (metric system).
@@ -115,7 +116,7 @@ UNIT_MAP: dict[str, str] = {
     "FOPR": "Sm3/day", "FGPR": "Sm3/day", "FWPR": "Sm3/day",
     "FLPR": "Sm3/day", "FWIR": "Sm3/day",
     "WOPR": "Sm3/day", "WGPR": "Sm3/day", "WWPR": "Sm3/day",
-    "WLPR": "Sm3/day", "WWIR": "Sm3/day",
+    "WLPR": "Sm3/day", "WWIR": "Sm3/day", "WBHP": "bar",
 }
 
 #: Permeability keywords in canonical (x, y, z) order.
@@ -155,6 +156,8 @@ STEP_TIME_TOL: float = 0.5
 #:     ``:Reservoir`` submodel and throws the rest away, which loses
 #:     ``dJ/dWellIndices``. This repeats its post-processing but also returns the
 #:     untouched per-model sensitivities, so one adjoint solve serves both.
+#:     Like ``subsurface_sensitivities_reuse`` it takes the relative tolerance
+#:     ``rtol`` of the adjoint linear solver.
 #:
 #: ``subsurface_wi_perm_jacobian``
 #:     Differentiates JutulDarcy's own Peaceman routine, so ``dWI/dK`` follows
@@ -183,9 +186,15 @@ STEP_TIME_TOL: float = 0.5
 #:     ``sum_i w_i * d_i`` over well data ``d_i`` as one sum objective, so its
 #:     gradient is ``H^T w`` from a single adjoint solve. Entries sharing a well
 #:     and quantity are grouped, so each ministep evaluates that quantity once.
+#:
+#: ``subsurface_well_qoi``
+#:     One objective closure per (well, target, time). Julia recompiles a
+#:     function every time it is redefined, so building each objective from
+#:     this single method keeps a sweep over many objectives cheap.
 _JULIA_HELPERS: str = """
-function subsurface_sensitivities_with_wells(case, result, obj)
-    sens = Jutul.solve_adjoint_sensitivities(case, result, obj)
+function subsurface_sensitivities_with_wells(case, result, obj, rtol)
+    sens = Jutul.solve_adjoint_sensitivities(case, result, obj;
+        linear_solver = Jutul.select_linear_solver(case.model, mode = :adjoint, rtol = rtol))
     rmodel = JutulDarcy.reservoir_model(case.model)
     rsens = haskey(sens, :Reservoir) ? sens[:Reservoir] : sens
     grad = Jutul.data_domain_to_parameters_gradient(rmodel, rsens)
@@ -206,7 +215,7 @@ function subsurface_wi_perm_jacobian(case, rtol)
     for (name, m) in pairs(model.models)
         JutulDarcy.model_or_domain_is_well(m) || continue
         dd = m.data_domain
-        WI    = dd[:well_index, p]
+        WI    = collect(case.parameters[name][:WellIndices])
         dims  = dd[:cell_dims, p]
         perm  = dd[:permeability, p]
         ntg   = dd[:net_to_gross, p]
@@ -264,7 +273,7 @@ function subsurface_packed_step_times(packed)
     return [ps[i].step_info[:time] for i in 1:length(ps)]
 end
 
-function subsurface_sensitivities_reuse(case, storage, packed, obj, n_steps)
+function subsurface_sensitivities_reuse(case, storage, packed, obj, n_steps, rtol)
     # Objective sparsity is cached on the storage after the first solve, so it
     # has to be dropped between objectives -- they touch different wells.
     osp = storage.objective_sparsity
@@ -280,7 +289,7 @@ function subsurface_sensitivities_reuse(case, storage, packed, obj, n_steps)
     # tolerance, so rebuild it here. It is cheap next to the two simulators the
     # storage holds, which is what we are actually hoisting.
     storage.forward_config[:linear_solver] =
-        Jutul.select_linear_solver(case.model, mode = :adjoint, rtol = 1e-6)
+        Jutul.select_linear_solver(case.model, mode = :adjoint, rtol = rtol)
 
     @. storage.dx = 0
     @. storage.rhs = 0
@@ -336,7 +345,7 @@ function subsurface_weighted_well_objective(wells, targets, is_rate, injectors, 
     end
     terms = [
         (well = k[1], target = getfield(JutulDarcy, k[2]), is_rate = k[3], injector = k[4],
-         times = v[1], weights = v[2])
+         is_bhp = k[2] === :BottomHolePressureTarget, times = v[1], weights = v[2])
         for (k, v) in groups
     ]
 
@@ -355,15 +364,39 @@ function subsurface_weighted_well_objective(wells, targets, is_rate, injectors, 
             controls = forces[:Facility].control
             haskey(controls, term.well) || continue
             ctrl = controls[term.well]
+            q = JutulDarcy.compute_well_qoi(model, state, forces, term.well, term.target)
+            if term.is_bhp
+                # Bottom-hole pressures are reported in bar, for producers and injectors alike.
+                obj += c * q / si_unit(:bar)
+                continue
+            end
             (term.injector ? ctrl isa JutulDarcy.InjectorControl : ctrl isa JutulDarcy.ProducerControl) || continue
             sgn = term.injector ? 1.0 : -1.0
-            q = JutulDarcy.compute_well_qoi(model, state, forces, term.well, term.target)
             # Rates are reported in Sm3/day, cumulatives in Sm3.
             obj += c * sgn * q * (term.is_rate ? si_unit(:day) : dt)
         end
         return obj
     end
     return weighted_well_objective
+end
+
+# Rate: only the step ending at `sec` counts, in Sm3/day. Cumulative: dt * rate up to `sec`.
+# Bottom-hole pressure: only the step ending at `sec` counts, in bar, for producers and injectors alike.
+function subsurface_well_qoi(well::Symbol, target, sec::Float64, is_rate::Bool)
+    is_bhp = target === JutulDarcy.BottomHolePressureTarget
+    return function (model, state, dt, step_info, forces)
+        t = step_info[:time]
+        if is_rate ? !isapprox(t, sec; rtol = 1e-9, atol = 1e-6) : t > sec
+            return 0.0
+        end
+        value = JutulDarcy.compute_well_qoi(model, state, forces, well, target)
+        if is_bhp
+            return value / si_unit(:bar)
+        end
+        ctrl = forces[:Facility].control[well]
+        sign = ctrl isa JutulDarcy.ProducerControl ? -1.0 : 1.0
+        return is_rate ? sign * value * si_unit(:day) : sign * dt * value
+    end
 end
 """
 
@@ -1037,7 +1070,9 @@ def well_QOI_objective(wellID: str, phaseID: str, time: Iterable[float],
     Each closure returns either a daily-volume contribution (``is_rate=True``,
     one time only) or the cumulative integrand over time up to a horizon
     (``is_rate=False``). The sign is flipped automatically for producers so
-    objectives are positive for "good" outcomes (e.g. produced oil).
+    objectives are positive for "good" outcomes (e.g. produced oil). The
+    bottom-hole pressure (``phaseID="bhp"``) is returned in bar at one time
+    only, without a sign flip.
 
     Parameters
     ----------
@@ -1072,40 +1107,13 @@ def well_QOI_objective(wellID: str, phaseID: str, time: Iterable[float],
         raise ValueError(f"Unknown rate type: {phaseID}")
     rate_sym = RATE_ID_MAP[phaseID]
 
-    qois = []
-    for i, sec in enumerate(time):
-        if is_rate:
-            # Instantaneous rate: contribute only at the exact step matching `sec`.
-            obj = julia.seval(
-                f"""
-                function well_QOI_{i}(model, state, dt, step_info, forces)
-                    if !isapprox(step_info[:time], {sec}; rtol=1e-9, atol=1e-6)
-                        return 0.0
-                    end
-                    ctrl = forces[:Facility].control[Symbol("{wellID}")]
-                    sign = ctrl isa JutulDarcy.ProducerControl ? -1.0 : 1.0
-                    rate = JutulDarcy.compute_well_qoi(model, state, forces, Symbol("{wellID}"), {rate_sym})
-                    return sign * rate * si_unit(:day) # rate is in Sm3/s: convert to Sm3/day
-                end
-                """
-            )
-        else:
-            # Cumulative: integrate (dt * rate) up to the horizon `sec`.
-            obj = julia.seval(
-                f"""
-                function well_QOI_{i}(model, state, dt, step_info, forces)
-                    if step_info[:time] > {sec}
-                        return 0.0
-                    end
-                    ctrl = forces[:Facility].control[Symbol("{wellID}")]
-                    sign = ctrl isa JutulDarcy.ProducerControl ? -1.0 : 1.0
-                    rate = JutulDarcy.compute_well_qoi(model, state, forces, Symbol("{wellID}"), {rate_sym})
-                    return sign * dt * rate
-                end
-                """
-            )
-        qois.append(obj)
-    return qois
+    _ensure_julia_helpers(julia)
+    target = julia.seval(rate_sym)
+    well = julia.Symbol(wellID)
+    return [
+        julia.subsurface_well_qoi(well, target, float(sec), bool(is_rate))
+        for sec in time
+    ]
 
 
 # ============================================================================ #
@@ -1189,6 +1197,15 @@ class JutulDarcy:
             Set False for results bit-identical to the per-objective path.
             Only applies to ``adjoint_mode="sensitivities"``. Default True.
 
+        - ``adjoint_rtol`` : float
+            Relative tolerance of the adjoint linear solver, measured against
+            the whole adjoint system. At the default the gradient carries an
+            absolute error of order ``1e-5 * max|g|``, which shows up as a
+            percent-level error in cells whose gradient is ~1e-3 of the maximum
+            (e.g. the host cell of a corner well). ``1e-8`` removes it.
+            Only applies to ``adjoint_mode="sensitivities"``. Default ``1e-6``
+            (Jutul's own default).
+
         - ``optimization_targets`` : Any
             Reserved for future use.
             
@@ -1198,7 +1215,8 @@ class JutulDarcy:
     Raises
     ------
     ValueError
-        If ``reporttype``, ``output_format`` or ``adjoint_mode`` is invalid.
+        If ``reporttype``, ``output_format``, ``adjoint_mode`` or
+        ``adjoint_rtol`` is invalid.
     """
 
     def __init__(self, options: dict):
@@ -1280,6 +1298,11 @@ class JutulDarcy:
             )
         if self.weighted_parameters is not None and self.adjoint_mode != "sensitivities":
             raise ValueError("'weighted_adjoint' requires adjoint_mode 'sensitivities'")
+        self.adjoint_rtol = float(options.get("adjoint_rtol", 1e-6))
+        if not 0.0 < self.adjoint_rtol < 1.0:
+            raise ValueError(
+                f"Invalid adjoint_rtol {self.adjoint_rtol}. Must be in (0, 1)"
+            )
         self.optimization_targets = options.get("optimization_targets")
 
         # ---- PET compatibility attributes -------------------------------- #
@@ -2210,13 +2233,16 @@ class JutulDarcy:
             # sensitivities from the same adjoint solve.
             if n_steps is None:
                 out = _suppress_julia(
-                    julia, "subsurface_sensitivities_with_wells(case, res, func)"
+                    julia,
+                    "subsurface_sensitivities_with_wells("
+                    f"case, res, func, {self.adjoint_rtol})"
                 )
             else:
                 out = _suppress_julia(
                     julia,
                     "subsurface_sensitivities_reuse("
-                    f"case, adj_storage, adj_packed, func, {n_steps})"
+                    f"case, adj_storage, adj_packed, func, {n_steps}, "
+                    f"{self.adjoint_rtol})"
                 )
             return out.reservoir, out.models
 

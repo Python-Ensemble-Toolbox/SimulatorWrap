@@ -22,6 +22,8 @@ dependencies = [
   "pandas",
   "resdata",
   "resfo_utilities",
+  "multiprocess",
+  "tqdm",
 ]
 
 [project.optional-dependencies]
