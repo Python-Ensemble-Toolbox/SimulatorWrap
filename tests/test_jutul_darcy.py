@@ -749,6 +749,39 @@ def test_weighted_adjoint_satisfies_steins_lemma(
     )
 
 
+def test_bhp_objective_of_a_shut_well(tmp_path, options, tiny_folder):
+    """
+    A shut well still reports a bottom-hole pressure (its top-node pressure),
+    while `compute_well_qoi` gives 0 for it. The WBHP objective must reproduce
+    the reported value, which both adjoint paths check before solving.
+    """
+    case_path = _copy_case_folder(tmp_path, tiny_folder, "TINY_SHUT")
+    runfile = case_path / "RUNFILE.mako"
+    deck = runfile.read_text()
+    assert deck.count("10*400 /") == 1
+    runfile.write_text(deck.replace(
+        "10*400 /", "5*400 /\n\nWELOPEN\n'PRO1' SHUT /\n/\n\nTSTEP\n5*400 /"
+    ))
+    datatype = ["WBHP:PRO1", "WOPR:PRO1"]
+
+    # Per-datum adjoint: asserts the objective equals the reported WBHP at every step.
+    output, _ = _run_case(case_path, {
+        **options, "datatype": datatype,
+        "adjoints": {"WBHP": {"wellID": "PRO1", "steps": "all", "parameters": ["log_permx"]}},
+    })
+    shut = output.index[5:]
+    assert (output.loc[shut, "WOPR:PRO1"] == 0).all(), "PRO1 is not shut"
+    assert (output.loc[shut, "WBHP:PRO1"] > 0).all()
+
+    # Weighted adjoint: raises if the objective does not reproduce the weighted data.
+    weights = pd.DataFrame(0.0, index=output.index, columns=datatype)
+    weights.loc[shut, "WBHP:PRO1"] = 1.0
+    _run_case(case_path, {
+        **options, "datatype": datatype,
+        "weighted_adjoint": {"parameters": ["log_permx"]}, "adjoint_weights": weights,
+    })
+
+
 def test_weighted_adjoint_rejects_weights_for_unreported_data(options, random_weights):
     """Weights naming a datatype or report point the run lacks are an error."""
     simulator = JutulDarcy(_weighted_options(options, random_weights))

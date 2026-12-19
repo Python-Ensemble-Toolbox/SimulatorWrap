@@ -364,12 +364,12 @@ function subsurface_weighted_well_objective(wells, targets, is_rate, injectors, 
             controls = forces[:Facility].control
             haskey(controls, term.well) || continue
             ctrl = controls[term.well]
-            q = JutulDarcy.compute_well_qoi(model, state, forces, term.well, term.target)
             if term.is_bhp
                 # Bottom-hole pressures are reported in bar, for producers and injectors alike.
-                obj += c * q / si_unit(:bar)
+                obj += c * subsurface_well_bhp(state, term.well) / si_unit(:bar)
                 continue
             end
+            q = JutulDarcy.compute_well_qoi(model, state, forces, term.well, term.target)
             (term.injector ? ctrl isa JutulDarcy.InjectorControl : ctrl isa JutulDarcy.ProducerControl) || continue
             sgn = term.injector ? 1.0 : -1.0
             # Rates are reported in Sm3/day, cumulatives in Sm3.
@@ -380,6 +380,11 @@ function subsurface_weighted_well_objective(wells, targets, is_rate, injectors, 
     return weighted_well_objective
 end
 
+# The bottom-hole pressure as JutulDarcy reports it (WBHP): the pressure of the well's top
+# node. Not `compute_well_qoi`, which returns 0 for a shut well, whose reported WBHP is
+# still that pressure; for an open well the two are the same.
+subsurface_well_bhp(state, well::Symbol) = state[well][:Pressure][1]
+
 # Rate: only the step ending at `sec` counts, in Sm3/day. Cumulative: dt * rate up to `sec`.
 # Bottom-hole pressure: only the step ending at `sec` counts, in bar, for producers and injectors alike.
 function subsurface_well_qoi(well::Symbol, target, sec::Float64, is_rate::Bool)
@@ -389,10 +394,10 @@ function subsurface_well_qoi(well::Symbol, target, sec::Float64, is_rate::Bool)
         if is_rate ? !isapprox(t, sec; rtol = 1e-9, atol = 1e-6) : t > sec
             return 0.0
         end
-        value = JutulDarcy.compute_well_qoi(model, state, forces, well, target)
         if is_bhp
-            return value / si_unit(:bar)
+            return subsurface_well_bhp(state, well) / si_unit(:bar)
         end
+        value = JutulDarcy.compute_well_qoi(model, state, forces, well, target)
         ctrl = forces[:Facility].control[well]
         sign = ctrl isa JutulDarcy.ProducerControl ? -1.0 : 1.0
         return is_rate ? sign * value * si_unit(:day) : sign * dt * value
