@@ -782,6 +782,48 @@ def test_bhp_objective_of_a_shut_well(tmp_path, options, tiny_folder):
     })
 
 
+def test_bhp_gradient_of_a_shut_rate_controlled_well(tmp_path, options, tiny_folder):
+    """
+    A shut well keeps the pressure of its last open step. On rate control that
+    pressure depends on the permeability, so INJ1's WBHP gradient at every shut
+    step must equal its non-zero gradient at the last open step, in both
+    adjoint paths.
+    """
+    case_path = _copy_case_folder(tmp_path, tiny_folder, "TINY_RATE_SHUT")
+    runfile = case_path / "RUNFILE.mako"
+    deck = runfile.read_text()
+    bhp_control = "'INJ1' WATER 'OPEN' BHP 2* 300/"
+    rate_control = "'INJ1' WATER 'OPEN' RATE 3000 1* 600/"
+    assert deck.count(bhp_control) == 1 and deck.count("10*400 /") == 1
+    runfile.write_text(deck.replace(bhp_control, rate_control).replace(
+        "10*400 /", "5*400 /\n\nWELOPEN\n'INJ1' SHUT /\n/\n\nTSTEP\n5*400 /"
+    ))
+    target, datatype = "WBHP:INJ1", ["WBHP:INJ1", "WWIR:INJ1"]
+    last_open, shut = REPORT_DATES[4], REPORT_DATES[5:]
+
+    output, gradient = _run_case(case_path, {
+        **options, "datatype": datatype, "perm_copied": True,
+        "adjoints": {"WBHP": {"wellID": "INJ1", "steps": [last_open, *shut], "parameters": ["permx"]}},
+    })
+    assert (output.loc[shut, "WWIR:INJ1"] == 0).all(), "INJ1 is not shut"
+    np.testing.assert_allclose(output.loc[shut, target], output.loc[last_open, target], rtol=1e-10)
+
+    expected = gradient.loc[last_open, (target, "permx")]
+    assert np.abs(expected).max() > 1e-6, f"{target} does not respond to the permeability"
+    # Inside the adjoint linear solver's default relative tolerance (1e-6).
+    atol = 1e-6 * np.abs(expected).max()
+    for date in shut:
+        np.testing.assert_allclose(gradient.loc[date, (target, "permx")], expected, rtol=0, atol=atol)
+
+    weights = pd.DataFrame(0.0, index=output.index, columns=datatype)
+    weights.loc[shut[-1], target] = 1.0
+    _, weighted = _run_case(case_path, {
+        **options, "datatype": datatype, "perm_copied": True,
+        "weighted_adjoint": {"parameters": ["permx"]}, "adjoint_weights": weights,
+    })
+    np.testing.assert_allclose(weighted["permx"], expected, rtol=0, atol=atol)
+
+
 def test_weighted_adjoint_rejects_weights_for_unreported_data(options, random_weights):
     """Weights naming a datatype or report point the run lacks are an error."""
     simulator = JutulDarcy(_weighted_options(options, random_weights))
